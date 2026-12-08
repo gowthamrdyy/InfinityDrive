@@ -1,58 +1,69 @@
-// ============================================
-// InfinityDrive — Dashboard Client Component
-// ============================================
-// Main dashboard view assembling Header, FileExplorer,
-// FloatingActionBar, and TransferModal.
-
 'use client';
 
-import { useState, useCallback } from 'react';
-import { Header } from '@/components/layout/Header';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { signOut } from 'next-auth/react';
 import { FileExplorer } from '@/components/FileExplorer';
-import { FloatingActionBar } from '@/components/FloatingActionBar';
-import { TransferModal } from '@/components/TransferModal';
 import { ProfileView } from '@/components/ProfileView';
-import { BottomNav } from '@/components/BottomNav';
+import { TransferModal } from '@/components/TransferModal';
 import { useFiles } from '@/hooks/useFiles';
 import { useLinkedAccounts } from '@/hooks/useLinkedAccounts';
+import { useQuota } from '@/hooks/useQuota';
 import { useTransfer } from '@/hooks/useTransfer';
-import { isFolder } from '@/lib/utils';
+import type { DriveFile } from '@/types';
 
-export function DashboardClient() {
-  // File management
+interface DashboardClientProps {
+  primaryAccount: {
+    email: string;
+    name: string;
+  };
+}
+
+export function DashboardClient({ primaryAccount }: DashboardClientProps) {
+  const primaryEmail = primaryAccount.email;
+  const primaryName = primaryAccount.name || 'My Drive';
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedFiles, setSelectedFiles] = useState<Map<string, DriveFile>>(new Map());
+  const [isTransferOpen, setIsTransferOpen] = useState(false);
+  const [transferFiles, setTransferFiles] = useState<DriveFile[]>([]);
+  const [transferDestinationId, setTransferDestinationId] = useState('');
+
   const {
     files,
     isLoading: filesLoading,
+    error: filesError,
     breadcrumbs,
     viewMode,
-    navigateToFolder,
+    linkedAccountId,
+    openFolder,
     navigateToBreadcrumb,
     goBack,
     showAllFiles,
     showHome,
+    showRecentFiles,
     showSharedFiles,
     showProfile,
     viewLinkedAccount,
-    linkedAccountId,
-    error,
+    partialErrors,
+    hasMore,
+    isLoadingMore,
+    loadMoreError,
+    loadMore,
     refresh: refreshFiles,
-  } = useFiles();
+  } = useFiles(searchTerm);
 
-  // Selection state
-  const [selectedFiles, setSelectedFiles] = useState<Set<string>>(new Set());
-
-  // Transfer modal
-  const [isModalOpen, setIsModalOpen] = useState(false);
-
-  // Linked accounts
   const {
     accounts,
     isLoading: accountsLoading,
+    error: accountsError,
     linkNewAccount,
     reverifyAccount,
+    refresh: refreshAccounts,
+    linkError,
+    linkNotice,
   } = useLinkedAccounts();
 
-  // Transfer execution
+  const { quota, primaryQuota } = useQuota();
   const {
     state: transferState,
     results: transferResults,
@@ -61,140 +72,163 @@ export function DashboardClient() {
     reset: resetTransfer,
   } = useTransfer();
 
-  // ---- Selection Handlers ----
-  const handleToggleSelect = useCallback((fileId: string) => {
-    setSelectedFiles((prev) => {
-      const next = new Set(prev);
-      if (next.has(fileId)) {
-        next.delete(fileId);
-      } else {
-        next.add(fileId);
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setSearchTerm(searchQuery.trim()), 300);
+    return () => window.clearTimeout(timeout);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (linkNotice) void refreshFiles();
+  }, [linkNotice, refreshFiles]);
+
+  const clearSelection = useCallback(() => setSelectedFiles(new Map()), []);
+
+  const resetWorkspace = useCallback(() => {
+    clearSelection();
+    setSearchQuery('');
+    setSearchTerm('');
+  }, [clearSelection]);
+
+  const availableDestinations = useMemo(() => {
+    if (selectedFiles.size === 0 || !primaryEmail) return [];
+    const sourceEmails = new Set(Array.from(selectedFiles.values()).map(
+      (file) => (file.accountEmail || file.ownerEmail || primaryEmail).toLowerCase()
+    ));
+    const candidates = [
+      { id: primaryEmail, email: primaryEmail, label: 'My Drive' },
+      ...accounts
+        .filter((account) => account.status === 'ACTIVE')
+        .map((account) => ({ id: account.id, email: account.email, label: account.email })),
+    ];
+    return candidates.filter((candidate) => !sourceEmails.has(candidate.email.toLowerCase()));
+  }, [accounts, primaryEmail, selectedFiles]);
+
+  const handleToggleFile = useCallback((file: DriveFile, selected: boolean) => {
+    setSelectedFiles((previous) => {
+      const next = new Map(previous);
+      if (selected) next.set(file.id, file);
+      else next.delete(file.id);
+      return next;
+    });
+  }, []);
+
+  const handleSetFilesSelected = useCallback((filesToSet: DriveFile[], selected: boolean) => {
+    setSelectedFiles((previous) => {
+      const next = new Map(previous);
+      for (const file of filesToSet) {
+        if (selected) next.set(file.id, file);
+        else next.delete(file.id);
       }
       return next;
     });
   }, []);
 
-  const handleSelectAll = useCallback(() => {
-    // Select only non-folder files
-    const fileIds = files
-      .filter((f) => !isFolder(f.mimeType))
-      .map((f) => f.id);
-    setSelectedFiles(new Set(fileIds));
-  }, [files]);
+  const handleOpenFolder = useCallback((file: DriveFile) => {
+    resetWorkspace();
+    const accountEmail = file.accountEmail || file.ownerEmail || primaryEmail;
+    openFolder(file.id, file.name, accountEmail, primaryEmail);
+  }, [openFolder, primaryEmail, resetWorkspace]);
 
-  const handleDeselectAll = useCallback(() => {
-    setSelectedFiles(new Set());
-  }, []);
+  const runWorkspaceAction = useCallback((action: () => void) => {
+    resetWorkspace();
+    action();
+  }, [resetWorkspace]);
 
-  // Clear selection when navigating folders
-  const handleNavigateToFolder = useCallback(
-    (folderId: string, folderName: string) => {
-      setSelectedFiles(new Set());
-      navigateToFolder(folderId, folderName);
-    },
-    [navigateToFolder]
-  );
+  const handleOpenTransfer = useCallback((destinationAccountId: string) => {
+    if (!destinationAccountId || selectedFiles.size === 0) return;
+    resetTransfer();
+    setTransferFiles(Array.from(selectedFiles.values()));
+    setTransferDestinationId(destinationAccountId);
+    setIsTransferOpen(true);
+  }, [resetTransfer, selectedFiles]);
 
-  const handleNavigateToBreadcrumb = useCallback(
-    (index: number) => {
-      setSelectedFiles(new Set());
-      navigateToBreadcrumb(index);
-    },
-    [navigateToBreadcrumb]
-  );
+  const handleConfirmTransfer = useCallback(async () => {
+    const fileIds = transferFiles.map((file) => file.id);
+    const sourceAccounts = Object.fromEntries(transferFiles.map((file) => [
+      file.id,
+      file.accountEmail || file.ownerEmail || primaryEmail,
+    ]));
 
-  const handleGoBack = useCallback(() => {
-    setSelectedFiles(new Set());
-    goBack();
-  }, [goBack]);
+    const response = await startTransfer(fileIds, sourceAccounts, transferDestinationId);
+    if (!response) return;
 
-  // ---- Transfer Handlers ----
-  const handleOpenTransfer = useCallback(() => {
-    setIsModalOpen(true);
-  }, []);
+    const movedIds = new Set(response.results
+      .filter((result) => result.status === 'SUCCESS')
+      .map((result) => result.fileId));
+    setSelectedFiles((previous) => new Map(
+      Array.from(previous.entries()).filter(([fileId]) => !movedIds.has(fileId))
+    ));
+    await Promise.all([refreshFiles(), refreshAccounts()]);
+  }, [primaryEmail, refreshAccounts, refreshFiles, startTransfer, transferDestinationId, transferFiles]);
 
-  const handleTransfer = useCallback(
-    async (linkedAccountId: string) => {
-      const fileIds = Array.from(selectedFiles);
-      await startTransfer(fileIds, linkedAccountId);
-      // Refresh file list after transfer
-      refreshFiles();
-      setSelectedFiles(new Set());
-    },
-    [selectedFiles, startTransfer, refreshFiles]
-  );
-
-  const handleCloseModal = useCallback(() => {
-    setIsModalOpen(false);
+  const handleCloseTransfer = useCallback(() => {
+    setIsTransferOpen(false);
+    setTransferFiles([]);
+    setTransferDestinationId('');
     resetTransfer();
   }, [resetTransfer]);
 
+  const activeDestination = availableDestinations.find((account) => account.id === transferDestinationId);
+
   return (
-    <div className="flex flex-col h-screen">
-      {/* Header */}
-      <Header />
-
-      {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-h-0 relative z-0">
-        {viewMode === 'profile' ? (
-          <ProfileView onViewFiles={viewLinkedAccount} />
-        ) : (
-          <FileExplorer
-            files={files}
-            isLoading={filesLoading}
-            error={error}
-            breadcrumbs={breadcrumbs}
-            selectedFiles={selectedFiles}
-            viewMode={viewMode}
-            onToggleSelect={handleToggleSelect}
-            onSelectAll={handleSelectAll}
-            onDeselectAll={handleDeselectAll}
-            onNavigateToFolder={handleNavigateToFolder}
-            onNavigateToBreadcrumb={handleNavigateToBreadcrumb}
-            onGoBack={handleGoBack}
-            onShowHome={showHome}
-            onShowAllFiles={showAllFiles}
-            onRefresh={() => refreshFiles()}
-            accounts={accounts}
-            linkedAccountId={linkedAccountId}
-            onViewLinkedAccount={viewLinkedAccount}
-          />
-        )}
-      </main>
-
-      {/* Floating Action Bar (when files selected) */}
-      <FloatingActionBar
-        selectedCount={selectedFiles.size}
-        onTransfer={handleOpenTransfer}
-        onDeselectAll={handleDeselectAll}
-      />
-
-      {/* Bottom Navigation */}
-      <BottomNav
-        activeTab={viewMode as any}
-        onTabChange={(tab) => {
-          if (tab === 'folders') showHome();
-          if (tab === 'all') showAllFiles();
-          if (tab === 'shared') showSharedFiles();
-          if (tab === 'profile') showProfile();
-        }}
-      />
-
-      {/* Transfer Modal */}
-      <TransferModal
-        isOpen={isModalOpen}
-        onClose={handleCloseModal}
-        selectedFileCount={selectedFiles.size}
+    <>
+      <FileExplorer
+        files={files}
+        isLoading={filesLoading}
+        error={filesError}
+        breadcrumbs={breadcrumbs}
+        viewMode={viewMode}
         accounts={accounts}
         accountsLoading={accountsLoading}
+        accountsError={accountsError instanceof Error ? accountsError.message : null}
+        linkedAccountId={linkedAccountId}
+        primaryEmail={primaryEmail}
+        primaryName={primaryName}
+        primaryQuota={primaryQuota ? { usage: primaryQuota.usage, limit: primaryQuota.limit } : null}
+        totalQuota={quota}
+        selectedFileIds={new Set(selectedFiles.keys())}
+        selectedCount={selectedFiles.size}
+        destinationAccounts={availableDestinations}
+        hasMore={hasMore}
+        isLoadingMore={isLoadingMore}
+        loadMoreError={loadMoreError}
+        partialErrors={partialErrors}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        onToggleFile={handleToggleFile}
+        onSetFilesSelected={handleSetFilesSelected}
+        onClearSelection={clearSelection}
+        onNavigateToFolder={handleOpenFolder}
+        onNavigateToBreadcrumb={navigateToBreadcrumb}
+        onGoBack={goBack}
+        onShowHome={() => runWorkspaceAction(showHome)}
+        onShowAllFiles={() => runWorkspaceAction(showAllFiles)}
+        onShowRecentFiles={() => runWorkspaceAction(showRecentFiles)}
+        onShowSharedFiles={() => runWorkspaceAction(showSharedFiles)}
+        onShowProfile={() => runWorkspaceAction(showProfile)}
+        onViewLinkedAccount={(email) => runWorkspaceAction(() => viewLinkedAccount(email))}
+        onRefresh={() => void refreshFiles()}
+        onLoadMore={() => void loadMore()}
+        onTransfer={handleOpenTransfer}
+        onLinkNewAccount={() => void linkNewAccount()}
+        onReverifyAccount={() => void reverifyAccount()}
+        onSignOut={() => void signOut({ callbackUrl: '/' })}
+        linkError={linkError}
+        linkNotice={linkNotice}
+      >
+        <ProfileView onViewFiles={(email) => runWorkspaceAction(() => viewLinkedAccount(email))} />
+      </FileExplorer>
+
+      <TransferModal
+        isOpen={isTransferOpen}
+        onClose={handleCloseTransfer}
+        selectedFiles={transferFiles}
+        destinationEmail={activeDestination?.email || transferDestinationId}
         transferState={transferState}
         transferResults={transferResults}
         transferError={transferError}
-        onTransfer={handleTransfer}
-        onLinkNew={linkNewAccount}
-        onReverify={reverifyAccount}
-        onReset={resetTransfer}
+        onTransfer={() => void handleConfirmTransfer()}
       />
-    </div>
+    </>
   );
 }

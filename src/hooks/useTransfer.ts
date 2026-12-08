@@ -14,7 +14,11 @@ export function useTransfer() {
   const [error, setError] = useState<string | null>(null);
 
   const startTransfer = useCallback(
-    async (fileIds: string[], linkedAccountId: string) => {
+    async (
+      fileIds: string[],
+      sourceAccounts: Record<string, string>,
+      destinationAccountId: string
+    ): Promise<TransferResponse | null> => {
       setState('transferring');
       setError(null);
       setResults(null);
@@ -23,7 +27,7 @@ export function useTransfer() {
         const response = await fetch('/api/transfer', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fileIds, linkedAccountId }),
+          body: JSON.stringify({ fileIds, sourceAccounts, destinationAccountId }),
         });
 
         const data: TransferResponse = await response.json();
@@ -35,11 +39,15 @@ export function useTransfer() {
         }
 
         setResults(data);
+        const firstFailure = data.results.find((result) => result.status === 'FAILED');
+        if (firstFailure?.error) setError(firstFailure.error);
         setState(data.success ? 'success' : 'error');
+        return data;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Transfer failed';
         setError(msg);
         setState('error');
+        return null;
       }
     },
     []

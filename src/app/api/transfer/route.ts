@@ -1,126 +1,151 @@
-// ============================================
-// InfinityDrive — Transfer API Route
-// ============================================
-// POST /api/transfer
-// Executes the Share→Copy→Delete pipeline for selected files.
-// Accepts { fileIds: string[], linkedAccountId: string }
+// Moves selected files between accounts owned by the signed-in user.
 
 import { NextRequest, NextResponse } from 'next/server';
+import { getToken } from 'next-auth/jwt';
+import type { drive_v3 } from 'googleapis';
+import type { DocumentReference } from 'firebase-admin/firestore';
 import { auth } from '@/lib/auth';
 import { db } from '@/lib/firebase';
 import { decrypt } from '@/lib/encryption';
 import { createDriveClient, createDriveClientFromRefreshToken } from '@/lib/google-drive';
 import { executeTransfer } from '@/lib/transfer-engine';
-import type { TransferRequest, TransferResponse } from '@/types';
+import type { TransferRequest, TransferResponse, TransferResult } from '@/types';
+
+interface SessionTokens {
+  accessToken?: string;
+  refreshToken?: string;
+}
+
+function primaryDriveFor(session: unknown): drive_v3.Drive {
+  const tokens = session as SessionTokens;
+  if (tokens.refreshToken) return createDriveClientFromRefreshToken(tokens.refreshToken);
+  if (tokens.accessToken) return createDriveClient(tokens.accessToken);
+  throw new Error('Primary account session expired. Sign in again to continue.');
+}
 
 export async function POST(request: NextRequest) {
   try {
     const session = await auth();
-    if (!session?.user?.email) {
+    const primaryEmail = session?.user?.email;
+    if (!primaryEmail) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Parse request body
-    const body: TransferRequest = await request.json();
-    const { fileIds, linkedAccountId } = body;
+    const body = await request.json() as Partial<TransferRequest>;
+    const fileIds = Array.from(new Set(
+      Array.isArray(body.fileIds)
+        ? body.fileIds.filter((fileId): fileId is string => typeof fileId === 'string' && fileId.length > 0)
+        : []
+    ));
+    const sourceAccounts = body.sourceAccounts;
+    const destinationAccountId = body.destinationAccountId;
 
-    if (!fileIds?.length || !linkedAccountId) {
+    if (fileIds.length === 0 || !sourceAccounts || !destinationAccountId) {
       return NextResponse.json(
-        { error: 'fileIds (array) and linkedAccountId are required' },
+        { error: 'Select files and choose a destination account.' },
         { status: 400 }
       );
     }
 
-    // Get primary user and access token
-    const accessToken = (session as unknown as Record<string, unknown>).accessToken as string;
-    if (!accessToken) {
+    const tokens = await getToken({
+      req: request,
+      secret: process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET,
+      secureCookie: request.nextUrl.protocol === 'https:',
+    }) as SessionTokens | null;
+    if (!tokens?.accessToken && !tokens?.refreshToken) {
       return NextResponse.json(
-        { error: 'Primary account access token missing. Re-authenticate.' },
+        { error: 'Your Google session expired. Sign in again to continue.' },
         { status: 401 }
       );
     }
-
-    const primaryEmail = session.user.email;
+    const primaryDrive = primaryDriveFor(tokens);
     const userRef = db.collection('users').doc(primaryEmail);
-    const userSnap = await userRef.get();
+    const linkedAccountsRef = userRef.collection('linkedAccounts');
+    const accountCache = new Map<string, { drive: drive_v3.Drive; email: string; status: string }>();
 
-    if (!userSnap.exists) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      );
+    accountCache.set(primaryEmail, {
+      drive: primaryDrive,
+      email: primaryEmail,
+      status: 'ACTIVE',
+    });
+
+    const getAccount = async (email: string) => {
+      const cached = accountCache.get(email);
+      if (cached) return cached;
+
+      const linkedSnap = await linkedAccountsRef.doc(email).get();
+      if (!linkedSnap.exists) throw new Error('A selected file belongs to an account that is no longer connected.');
+      const linked = linkedSnap.data();
+      if (!linked?.encryptedRefreshToken || linked.status === 'EXPIRED') {
+        throw new Error(`${email} needs to be reconnected before it can transfer files.`);
+      }
+
+      const account = {
+        drive: createDriveClientFromRefreshToken(decrypt(String(linked.encryptedRefreshToken))),
+        email: String(linked.email || email),
+        status: String(linked.status || 'ACTIVE'),
+      };
+      accountCache.set(email, account);
+      return account;
+    };
+
+    const destination = await getAccount(destinationAccountId);
+    const groups = new Map<string, string[]>();
+    for (const fileId of fileIds) {
+      const sourceEmail = sourceAccounts[fileId];
+      if (typeof sourceEmail !== 'string' || !sourceEmail) {
+        return NextResponse.json(
+          { error: 'One or more selected files have no connected source account. Refresh the file list and try again.' },
+          { status: 400 }
+        );
+      }
+      if (sourceEmail === destinationAccountId) {
+        return NextResponse.json(
+          { error: 'Choose a destination different from every selected file’s current account.' },
+          { status: 400 }
+        );
+      }
+      const group = groups.get(sourceEmail) || [];
+      group.push(fileId);
+      groups.set(sourceEmail, group);
     }
 
-    const linkedAccountRef = userRef.collection('linkedAccounts').doc(linkedAccountId);
-    const linkedAccountSnap = await linkedAccountRef.get();
-
-    if (!linkedAccountSnap.exists) {
-      return NextResponse.json(
-        { error: 'Linked account not found' },
-        { status: 404 }
-      );
-    }
-
-    const linkedAccount = linkedAccountSnap.data()!;
-
-    if (linkedAccount.status === 'EXPIRED') {
-      return NextResponse.json(
-        { error: 'Secondary account token expired. Please re-verify.' },
-        { status: 401 }
-      );
-    }
-
-    // Decrypt the secondary account's refresh token
-    let secondaryRefreshToken: string;
-    try {
-      secondaryRefreshToken = decrypt(linkedAccount.encryptedRefreshToken);
-    } catch {
-      return NextResponse.json(
-        { error: 'Failed to decrypt secondary account token' },
-        { status: 500 }
-      );
-    }
-
-    // Initialize both Drive clients
-    let primaryDrive;
-    const refreshToken = (session as unknown as Record<string, unknown>).refreshToken as string;
-    if (refreshToken) {
-      primaryDrive = createDriveClientFromRefreshToken(refreshToken);
-    } else {
-      primaryDrive = createDriveClient(accessToken);
-    }
-    const secondaryDrive = createDriveClientFromRefreshToken(secondaryRefreshToken);
+    const sources = await Promise.all(Array.from(groups.keys()).map(async (email) => ({
+      email,
+      account: await getAccount(email),
+    })));
 
     const transferLogsRef = userRef.collection('transferLogs');
-
-    // Create transfer log entries
+    const logRefs = new Map<string, DocumentReference>();
     for (const fileId of fileIds) {
-      // Use linkedAccountId and fileId to create a predictable document ID
-      const docId = `${linkedAccountId}_${fileId}`;
-      await transferLogsRef.doc(docId).set({
-        linkedAccountId,
-        fileName: fileId, // Will be updated with actual names during transfer
+      const logRef = transferLogsRef.doc();
+      await logRef.set({
+        sourceAccounts: sourceAccounts[fileId],
+        destinationAccountId,
+        fileName: fileId,
         status: 'PENDING',
         createdAt: new Date().toISOString(),
       });
+      logRefs.set(fileId, logRef);
     }
 
-    // Execute the transfer pipeline
-    console.log(
-      `[Transfer] Starting transfer of ${fileIds.length} file(s) to ${linkedAccount.email}`
-    );
+    console.log(`[Transfer] Starting transfer of ${fileIds.length} file(s) to ${destination.email}`);
+    const results: TransferResult[] = [];
+    for (const { email, account } of sources) {
+      const sourceResults = await executeTransfer({
+        sourceDrive: account.drive,
+        destinationDrive: destination.drive,
+        destinationEmail: destination.email,
+        fileIds: groups.get(email) || [],
+      });
+      results.push(...sourceResults);
+    }
 
-    const results = await executeTransfer({
-      primaryDrive,
-      secondaryDrive,
-      secondaryEmail: linkedAccount.email,
-      fileIds,
-    });
-
-    // Update transfer logs with results
-    for (const result of results) {
-      const docId = `${linkedAccountId}_${result.fileId}`;
-      await transferLogsRef.doc(docId).update({
+    for (const fileId of fileIds) {
+      const logRef = logRefs.get(fileId);
+      const result = results.find((entry) => entry.fileId === fileId);
+      if (!logRef || !result) continue;
+      await logRef.update({
         fileName: result.fileName,
         status: result.status,
         error: result.error || null,
@@ -128,33 +153,28 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    const selectedResults = fileIds.map((fileId) => results.find((result) => result.fileId === fileId));
+    const completedSelections = selectedResults.filter((result) => result?.status === 'SUCCESS').length;
+    const failedSelections = selectedResults.filter((result) => result?.status === 'FAILED').length;
     const response: TransferResponse = {
-      success: results.every((r) => r.status === 'SUCCESS'),
+      success: failedSelections === 0 && completedSelections === fileIds.length,
       results,
-      totalTransferred: results.filter((r) => r.status === 'SUCCESS').length,
-      totalFailed: results.filter((r) => r.status === 'FAILED').length,
+      totalTransferred: completedSelections,
+      totalFailed: failedSelections + selectedResults.filter((result) => !result).length,
     };
 
-    console.log(
-      `[Transfer] Complete: ${response.totalTransferred} succeeded, ${response.totalFailed} failed`
-    );
-
+    console.log(`[Transfer] Complete: ${response.totalTransferred} succeeded, ${response.totalFailed} failed`);
     return NextResponse.json(response);
   } catch (error) {
     console.error('[API] Transfer failed:', error);
-
-    // Check for auth errors specifically
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    if (errorMsg.includes('invalid_grant') || errorMsg.includes('Token has been expired')) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('invalid_grant') || message.includes('Token has been expired')) {
       return NextResponse.json(
-        { error: 'Authentication expired. Please re-verify the secondary account.' },
+        { error: 'A connected Google account expired. Reconnect it, then try again.' },
         { status: 401 }
       );
     }
 
-    return NextResponse.json(
-      { error: 'Transfer failed: ' + errorMsg },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: message || 'Transfer failed. Try again.' }, { status: 500 });
   }
 }

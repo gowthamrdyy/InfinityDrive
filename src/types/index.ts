@@ -13,7 +13,16 @@ export interface DriveFile {
   modifiedTime?: string;
   parents?: string[];
   shared?: boolean;
+  webViewLink?: string;
   ownerEmail?: string;
+  accountEmail?: string;
+}
+
+/** A page of files returned by the Drive API. */
+export interface DriveFilesPage {
+  files: DriveFile[];
+  nextCursor?: string;
+  partialErrors?: string[];
 }
 
 /** Storage quota information from Drive API */
@@ -53,7 +62,8 @@ export interface TransferResult {
 /** Request body for POST /api/transfer */
 export interface TransferRequest {
   fileIds: string[];
-  linkedAccountId: string;
+  sourceAccounts: Record<string, string>;
+  destinationAccountId: string;
 }
 
 /** Response from POST /api/transfer */

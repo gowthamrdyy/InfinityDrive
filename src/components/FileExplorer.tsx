@@ -1,415 +1,590 @@
-// ============================================
-// InfinityDrive — FileExplorer Component (Airbnb Redesign)
-// ============================================
-// File grid with sticky search pill, horizontal categories, and bottom nav.
-
 'use client';
 
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { 
-  ChevronRight, FolderOpen, RefreshCw, ArrowLeft, 
-  Search, SlidersHorizontal, Download, Share, Info, Trash2, File,
-  LayoutGrid, List
+import { useMemo, useState, type ReactNode } from 'react';
+import {
+  ArrowLeft,
+  Clock3,
+  LayoutGrid,
+  Link2,
+  Search,
+  Settings2,
+  X,
 } from 'lucide-react';
+import type { BreadcrumbItem, DriveFile, LinkedAccountInfo } from '@/types';
+import { formatBytes, getStorageStatus, isFolder } from '@/lib/utils';
 import { FileCard } from './FileCard';
-import { FileListItem } from './FileListItem';
-import { InteractiveFolderGallery } from './ui/interactive-folder-gallery';
-import { BottomSheet } from './ui/BottomSheet';
-import { BottomNav } from './BottomNav';
-import type { DriveFile, BreadcrumbItem, LinkedAccountInfo } from '@/types';
-import { isFolder, formatBytes } from '@/lib/utils';
+
+type ViewMode = 'folders' | 'all' | 'recent' | 'shared' | 'profile' | 'linked';
+
+interface DriveDestination {
+  id: string;
+  email: string;
+  label: string;
+}
 
 interface FileExplorerProps {
   files: DriveFile[];
   isLoading: boolean;
   error?: Error | null;
   breadcrumbs: BreadcrumbItem[];
-  selectedFiles: Set<string>;
-  viewMode?: 'folders' | 'all' | 'shared' | 'profile' | 'linked';
-  accounts?: LinkedAccountInfo[];
+  viewMode: ViewMode;
   linkedAccountId?: string;
-  onToggleSelect: (fileId: string) => void;
-  onSelectAll: () => void;
-  onDeselectAll: () => void;
-  onNavigateToFolder: (folderId: string, folderName: string) => void;
+  accounts: LinkedAccountInfo[];
+  accountsLoading: boolean;
+  accountsError: string | null;
+  primaryEmail: string;
+  primaryName: string;
+  primaryQuota: { usage: number; limit: number } | null;
+  totalQuota: { usage: number; limit: number } | null;
+  selectedFileIds: Set<string>;
+  selectedCount: number;
+  destinationAccounts: DriveDestination[];
+  hasMore: boolean;
+  isLoadingMore: boolean;
+  loadMoreError: string | null;
+  partialErrors: string[];
+  searchQuery: string;
+  onSearchQueryChange: (query: string) => void;
+  onToggleFile: (file: DriveFile, selected: boolean) => void;
+  onSetFilesSelected: (files: DriveFile[], selected: boolean) => void;
+  onClearSelection: () => void;
+  onNavigateToFolder: (file: DriveFile) => void;
   onNavigateToBreadcrumb: (index: number) => void;
   onGoBack: () => void;
-  onShowHome?: () => void;
-  onShowAllFiles?: () => void;
-  onViewLinkedAccount?: (email: string) => void;
+  onShowHome: () => void;
+  onShowAllFiles: () => void;
+  onShowRecentFiles: () => void;
+  onShowSharedFiles: () => void;
+  onShowProfile: () => void;
+  onViewLinkedAccount: (email: string) => void;
   onRefresh: () => void;
+  onLoadMore: () => void;
+  onTransfer: (destinationAccountId: string) => void;
+  onLinkNewAccount: () => void;
+  onReverifyAccount: () => void;
+  onSignOut: () => void;
+  linkError?: string | null;
+  linkNotice?: string | null;
+  children?: ReactNode;
 }
 
-export function FileExplorer({
+type Category = 'all' | 'folders' | 'images' | 'documents';
+type SortMode = 'name' | 'recent' | 'largest';
+
+const categories: Array<{ id: Category; label: string }> = [
+  { id: 'all', label: 'All items' },
+  { id: 'folders', label: 'Folders' },
+  { id: 'images', label: 'Images' },
+  { id: 'documents', label: 'Documents' },
+];
+
+function shortEmail(email: string) {
+  const [name, domain] = email.split('@');
+  if (!domain || name.length <= 18) return email;
+  return `${name.slice(0, 15)}…@${domain}`;
+}
+
+export function FileExplorer(props: FileExplorerProps) {
+  const routeKey = [
+    props.viewMode,
+    props.linkedAccountId || '',
+    props.breadcrumbs.map((item) => item.id).join('/'),
+  ].join(':');
+
+  return <FileExplorerContent key={routeKey} {...props} />;
+}
+
+function FileExplorerContent({
   files,
   isLoading,
   error,
   breadcrumbs,
-  selectedFiles,
-  viewMode = 'folders',
-  accounts = [],
+  viewMode,
   linkedAccountId,
-  onToggleSelect,
-  onSelectAll,
-  onDeselectAll,
+  accounts,
+  accountsLoading,
+  accountsError,
+  primaryEmail,
+  primaryName,
+  primaryQuota,
+  totalQuota,
+  selectedFileIds,
+  selectedCount,
+  destinationAccounts,
+  hasMore,
+  isLoadingMore,
+  loadMoreError,
+  partialErrors,
+  searchQuery,
+  onSearchQueryChange,
+  onToggleFile,
+  onSetFilesSelected,
+  onClearSelection,
   onNavigateToFolder,
+  onNavigateToBreadcrumb,
   onGoBack,
   onShowHome,
   onShowAllFiles,
+  onShowRecentFiles,
+  onShowSharedFiles,
+  onShowProfile,
   onViewLinkedAccount,
   onRefresh,
+  onLoadMore,
+  onTransfer,
+  onLinkNewAccount,
+  onReverifyAccount,
+  onSignOut,
+  linkError,
+  linkNotice,
+  children,
 }: FileExplorerProps) {
-  const [isSelectMode, setIsSelectMode] = useState(false);
-  const [activeFileSheet, setActiveFileSheet] = useState<DriveFile | null>(null);
-  const [activeCategory, setActiveCategory] = useState<'all' | 'folders' | 'images' | 'documents'>('all');
-  
-  // Default to list view for shared mode, otherwise grid
-  const [isListView, setIsListView] = useState(viewMode === 'shared');
-  
-  // Update view mode toggle when viewMode changes
-  useEffect(() => {
-    if (viewMode === 'shared') setIsListView(true);
-  }, [viewMode]);
+  const [activeCategory, setActiveCategory] = useState<Category>('all');
+  const [sortMode, setSortMode] = useState<SortMode>(() => viewMode === 'recent' ? 'recent' : 'name');
+  const [destinationAccountId, setDestinationAccountId] = useState('');
+  const isSettings = viewMode === 'profile';
+  const isCombinedView = viewMode === 'all' || viewMode === 'recent';
+  const isNestedFolder = breadcrumbs.length > 1;
+  const ownedAccountEmails = useMemo(
+    () => new Set([primaryEmail, ...accounts.filter((account) => account.status === 'ACTIVE').map((account) => account.email)].map((email) => email.toLowerCase())),
+    [accounts, primaryEmail]
+  );
 
-  // Filter files based on active category
-  const filteredFiles = files.filter(file => {
-    if (activeCategory === 'all') return true;
-    if (activeCategory === 'folders') return isFolder(file.mimeType);
-    if (activeCategory === 'images') return !isFolder(file.mimeType) && file.mimeType.startsWith('image/');
-    if (activeCategory === 'documents') return !isFolder(file.mimeType) && !file.mimeType.startsWith('image/');
-    return true;
-  });
+  const effectiveDestinationId = destinationAccounts.some((account) => account.id === destinationAccountId)
+    ? destinationAccountId
+    : destinationAccounts[0]?.id || '';
 
-  const hasSelection = selectedFiles.size > 0;
-  const allSelected = filteredFiles.length > 0 && selectedFiles.size === filteredFiles.filter(f => !isFolder(f.mimeType)).length;
+  const selectableFiles = useMemo(() => files.filter((file) => {
+    const sourceEmail = file.accountEmail;
+    const isOwnedBySource = !file.ownerEmail || file.ownerEmail.toLowerCase() === sourceEmail?.toLowerCase();
+    return !isFolder(file.mimeType) && Boolean(sourceEmail && ownedAccountEmails.has(sourceEmail.toLowerCase()) && isOwnedBySource);
+  }), [files, ownedAccountEmails]);
+  const selectableFileIds = useMemo(() => new Set(selectableFiles.map((file) => file.id)), [selectableFiles]);
 
-  const toggleSelectMode = () => {
-    if (isSelectMode) {
-      onDeselectAll();
+  const filteredFiles = useMemo(() => {
+    const filtered = files.filter((file) => {
+      if (activeCategory === 'folders') return isFolder(file.mimeType);
+      if (activeCategory === 'images') return file.mimeType.startsWith('image/');
+      if (activeCategory === 'documents') {
+        return !isFolder(file.mimeType) && !file.mimeType.startsWith('image/') &&
+          !file.mimeType.startsWith('audio/') && !file.mimeType.startsWith('video/');
+      }
+      return true;
+    });
+
+    if (sortMode === 'recent') {
+      filtered.sort((a, b) => Date.parse(b.modifiedTime || '') - Date.parse(a.modifiedTime || ''));
+    } else if (sortMode === 'largest') {
+      filtered.sort((a, b) => Number(b.size || 0) - Number(a.size || 0));
+    } else {
+      filtered.sort((a, b) => {
+        const folderOrder = Number(isFolder(b.mimeType)) - Number(isFolder(a.mimeType));
+        return folderOrder || a.name.localeCompare(b.name);
+      });
     }
-    setIsSelectMode(!isSelectMode);
+    return filtered;
+  }, [activeCategory, files, sortMode]);
+
+  const visibleSelectableFiles = filteredFiles.filter((file) => selectableFileIds.has(file.id));
+  const allVisibleSelected = visibleSelectableFiles.length > 0 &&
+    visibleSelectableFiles.every((file) => selectedFileIds.has(file.id));
+
+  const title = isNestedFolder
+    ? breadcrumbs[breadcrumbs.length - 1].name
+    : viewMode === 'all'
+      ? 'All files'
+      : viewMode === 'recent'
+        ? 'Recent'
+        : viewMode === 'shared'
+          ? 'Shared with me'
+          : viewMode === 'profile'
+            ? 'Account settings'
+            : linkedAccountId
+              ? shortEmail(linkedAccountId)
+              : 'My Drive';
+
+  const accountCount = (email: string) => files.filter((file) => (file.accountEmail || file.ownerEmail)?.toLowerCase() === email.toLowerCase()).length;
+  const totalStorageStatus = totalQuota && totalQuota.limit > 0
+    ? getStorageStatus(totalQuota.usage, totalQuota.limit)
+    : null;
+
+  const openFile = (file: DriveFile) => {
+    if (isFolder(file.mimeType)) {
+      onNavigateToFolder(file);
+      return;
+    }
+    const url = file.webViewLink || `https://drive.google.com/open?id=${encodeURIComponent(file.id)}`;
+    window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  const handleFileClick = (file: DriveFile) => {
-    if (!isFolder(file.mimeType)) {
-      setActiveFileSheet(file);
-    }
-  };
+  const renderAccount = (
+    id: string,
+    email: string,
+    label: string,
+    active: boolean,
+    quota: { usage: number | null; limit: number | null } | null,
+    status: 'ACTIVE' | 'EXPIRED' = 'ACTIVE'
+  ) => {
+    const usage = quota?.usage ?? null;
+    const limit = quota?.limit ?? null;
+    const percentage = usage != null && limit != null && limit > 0
+      ? Math.min((usage / limit) * 100, 100)
+      : 0;
+    const count = accountCount(email);
 
-  const categories = [
-    { id: 'all', label: 'All Items' },
-    { id: 'folders', label: 'Folders' },
-    { id: 'images', label: 'Images' },
-    { id: 'documents', label: 'Documents' },
-  ] as const;
+    return (
+      <div key={id} className={`account-item${active ? ' active' : ''}`}>
+        <button
+          type="button"
+          className="account-select"
+          onClick={() => email === primaryEmail ? onShowHome() : onViewLinkedAccount(email)}
+          aria-current={active ? 'page' : undefined}
+          title={email}
+        >
+          <span className="account-row">
+            <span className="account-id">
+              <span className="drive-badge">
+                <span className="drive-letter">g</span>
+              </span>
+              <span className="account-name">{label}</span>
+            </span>
+            <span className="account-count">{count}{hasMore && count > 0 ? '+' : ''}</span>
+          </span>
+          <span className={`account-health${status === 'EXPIRED' ? ' expired' : ''}`}>
+            {status === 'EXPIRED' ? 'Reconnect required' : email}
+          </span>
+        </button>
+        {usage != null && limit != null && (
+          <div className="account-meter" aria-label={`${formatBytes(usage)} used of ${formatBytes(limit)}`}>
+            <div className="progress-track"><div className="progress-fill" style={{ width: `${percentage}%` }} /></div>
+            <span className="account-usage">{formatBytes(usage)} / {formatBytes(limit)}</span>
+          </div>
+        )}
+        {status === 'EXPIRED' && (
+          <button type="button" className="account-reconnect" onClick={onReverifyAccount}>
+            Reconnect drive
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-transparent relative z-10 pb-20">
-      
-      {/* Top Section: Navigation */}
-      <div className="sticky top-0 z-30 bg-background/50 backdrop-blur-3xl pt-4 pb-2 px-6 border-b border-border-glass">
-        
-        {/* Navigation Bar */}
-        <div className="flex items-center gap-3 px-2 py-1">
-          <div className="flex-1 min-w-0 flex items-center">
-            {breadcrumbs.length > 1 ? (
-              <div className="flex items-center gap-2">
-                <button 
-                  onClick={onGoBack}
-                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center -ml-2 transition-colors cursor-pointer"
-                >
-                  <ArrowLeft size={20} strokeWidth={2.5} className="text-accent" />
-                </button>
-                <div className="flex flex-col">
-                  <span className="text-[15px] font-bold text-text-primary truncate leading-tight drop-shadow-md">
-                    {breadcrumbs[breadcrumbs.length - 1].name}
-                  </span>
-                  <span className="text-[12px] text-text-secondary truncate leading-tight font-medium">
-                    {files.length} items
-                  </span>
+    <div className="app-shell">
+      <div className="app-frame">
+        <aside className="sidebar" aria-label="Accounts and storage">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <circle cx="9" cy="9" r="4.5" stroke="currentColor" strokeWidth="1.75" />
+                <circle cx="15" cy="9" r="4.5" stroke="currentColor" strokeWidth="1.75" />
+                <circle cx="9" cy="15" r="4.5" stroke="currentColor" strokeWidth="1.75" />
+                <circle cx="15" cy="15" r="4.5" stroke="currentColor" strokeWidth="1.75" />
+              </svg>
+            </span>
+            <span className="brand-name">InfinityDrive</span>
+          </div>
+
+          <section className="storage-card" aria-label="Combined storage">
+            <div className="storage-label">Combined storage</div>
+            {totalStorageStatus && totalQuota ? (
+              <>
+                <div className="storage-figure">
+                  <span className="storage-used">{formatBytes(totalQuota.usage)}</span>
+                  <span className="storage-total">of {formatBytes(totalQuota.limit)}</span>
                 </div>
-              </div>
+                <div className="storage-avail">{formatBytes(Math.max(0, totalQuota.limit - totalQuota.usage))} available</div>
+                <div className="progress-track" aria-label={`${Math.round(totalStorageStatus.percentage)} percent used`}>
+                  <div className="progress-fill" style={{ width: `${totalStorageStatus.percentage}%` }} />
+                </div>
+              </>
             ) : (
-              <div className="flex flex-col w-full max-w-[240px]">
-                {viewMode === 'folders' || viewMode === 'linked' ? (
-                  <div className="relative flex items-center">
-                    <select
-                      value={linkedAccountId || 'primary'}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === 'primary' && onShowHome) {
-                          onShowHome();
-                        } else if (onViewLinkedAccount) {
-                          onViewLinkedAccount(val);
-                        }
-                      }}
-                      className="appearance-none bg-transparent text-[24px] font-bold text-text-primary tracking-tight leading-tight w-full cursor-pointer pr-8 outline-none truncate"
-                    >
-                      <option value="primary" className="bg-background text-text-primary">My Primary Drive</option>
-                      {accounts.map(acc => (
-                        <option key={acc.id} value={acc.email} className="bg-background text-text-primary">
-                          {acc.email}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="absolute right-0 top-1/2 -translate-y-1/2 pointer-events-none text-text-tertiary">
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-                    </div>
-                  </div>
-                ) : (
-                  <h1 className="text-[24px] font-bold text-text-primary tracking-tight leading-tight">
-                    {viewMode === 'all' ? 'All Files' : viewMode === 'shared' ? 'Shared with me' : 'My Drive'}
-                  </h1>
-                )}
-              </div>
+              <div className="storage-avail">Storage totals are loading or unavailable</div>
             )}
-          </div>
-          
-          <button 
-            onClick={onRefresh}
-            className="w-10 h-10 rounded-full flex items-center justify-center hover:bg-white/10 transition-colors flex-shrink-0 cursor-pointer"
-          >
-            <RefreshCw size={20} strokeWidth={2.5} className={`text-accent ${isLoading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
+          </section>
 
-        {/* Actions Row */}
-        <div className="flex items-center justify-between mt-4">
-          {/* Category Tabs */}
-          <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1 flex-1">
-            {categories.map((cat) => (
+          <section aria-label="Connected drives">
+            <div className="sidebar-section-head">
+              <span className="sidebar-section-title">Connected drives</span>
+              <span className="account-count">{accounts.length + 1}</span>
+            </div>
+            <div className="account-list">
               <button
-                key={cat.id}
-                onClick={() => setActiveCategory(cat.id)}
-                className={`px-4 py-1.5 rounded-full text-sm font-medium whitespace-nowrap transition-all ${
-                  activeCategory === cat.id
-                    ? 'bg-accent text-white shadow-md shadow-accent/20'
-                    : 'bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary'
-                }`}
+                type="button"
+                className={`account-item${viewMode === 'all' || viewMode === 'recent' || viewMode === 'shared' ? ' active' : ''}`}
+                onClick={onShowAllFiles}
               >
-                {cat.label}
+                <span className="account-row">
+                  <span className="account-id">
+                    <span className="drive-badge"><LayoutGrid size={14} strokeWidth={1.75} /></span>
+                    <span className="account-name">All drives</span>
+                  </span>
+                  <span className="account-count">{files.length}{hasMore ? '+' : ''}</span>
+                </span>
               </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-2 ml-4 flex-shrink-0">
-            {/* View Toggle */}
-            <button
-              onClick={() => setIsListView(!isListView)}
-              className="p-1.5 rounded-full hover:bg-surface-2 text-text-secondary hover:text-text-primary transition-colors cursor-pointer"
-              title={isListView ? "Switch to Grid View" : "Switch to List View"}
-            >
-              {isListView ? <LayoutGrid size={20} /> : <List size={20} />}
+              {renderAccount(
+                primaryEmail,
+                primaryEmail,
+                primaryName || 'My Drive',
+                viewMode === 'folders' && !linkedAccountId,
+                primaryQuota,
+              )}
+              {accounts.map((account) => renderAccount(
+                account.id,
+                account.email,
+                shortEmail(account.email),
+                linkedAccountId === account.email && viewMode === 'linked',
+                { usage: account.storageUsed, limit: account.storageLimit },
+                account.status,
+              ))}
+            </div>
+            {accountsError && <p className="sidebar-message" role="alert">{accountsError}</p>}
+            {accountsLoading && <p className="sidebar-message" role="status">Updating connected drives…</p>}
+            <button type="button" className="btn-link-account" onClick={onLinkNewAccount}>
+              <Link2 size={15} strokeWidth={1.75} />
+              Link Google Drive
             </button>
-
-            {/* Select Mode Toggle */}
-            {files.length > 0 && (
-              <button
-                onClick={toggleSelectMode}
-                className={`text-[14px] font-bold hover:scale-105 active:scale-95 transition-all cursor-pointer px-4 py-1.5 rounded-full ${
-                  isSelectMode ? 'bg-accent/20 text-accent' : 'bg-surface-2 text-text-primary'
-                }`}
-              >
-                {isSelectMode ? 'Done' : 'Select'}
-              </button>
+            {(linkError || linkNotice) && (
+              <p className="sidebar-message" role={linkError ? 'alert' : 'status'}>
+                {linkError || linkNotice}
+              </p>
             )}
-          </div>
-        </div>
-      </div>
+          </section>
 
-      {/* Select Mode Toolbar */}
-      <AnimatePresence>
-        {isSelectMode && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            className="overflow-hidden glass-panel border-x-0 border-t-0"
-          >
-            <div className="px-6 py-3 flex items-center justify-between">
-              <span className="text-[15px] font-semibold text-text-primary">{selectedFiles.size} selected</span>
-              <button
-                onClick={hasSelection && allSelected ? onDeselectAll : onSelectAll}
-                className="text-[15px] font-bold text-accent hover:text-accent-hover transition-colors"
-              >
-                {hasSelection && allSelected ? 'Deselect all' : 'Select all'}
-              </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          <nav className="sidebar-footer" aria-label="Views">
+            <button type="button" className={`nav-link${viewMode === 'all' ? ' active' : ''}`} onClick={onShowAllFiles}>
+              <LayoutGrid size={16} strokeWidth={1.75} /> All files
+            </button>
+            <button type="button" className={`nav-link${viewMode === 'recent' ? ' active' : ''}`} onClick={onShowRecentFiles}>
+              <Clock3 size={16} strokeWidth={1.75} /> Recent
+            </button>
+            <button type="button" className={`nav-link${viewMode === 'shared' ? ' active' : ''}`} onClick={onShowSharedFiles}>
+              <Link2 size={16} strokeWidth={1.75} /> Shared with me
+            </button>
+            <button type="button" className={`nav-link${viewMode === 'profile' ? ' active' : ''}`} onClick={onShowProfile}>
+              <Settings2 size={16} strokeWidth={1.75} /> Account settings
+            </button>
+            <button type="button" className="nav-link" onClick={onSignOut}>
+              <X size={16} strokeWidth={1.75} /> Sign out
+            </button>
+          </nav>
+        </aside>
 
-      {/* Grid List */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-6 pb-12">
-        {isLoading ? (
-          <div className={isListView ? "flex flex-col gap-3" : "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-4 gap-y-8"}>
-            {Array.from({ length: 12 }).map((_, i) => (
-              isListView ? (
-                <div key={i} className="flex items-center gap-4 p-3 rounded-2xl bg-surface-2/30">
-                  <div className="skeleton w-12 h-12 rounded-xl" />
-                  <div className="flex flex-col flex-1 gap-2">
-                    <div className="skeleton h-[16px] w-[60%] rounded" />
-                    <div className="skeleton h-[14px] w-[40%] rounded" />
-                  </div>
+        <main className="workspace">
+          <header className="topbar">
+            <div className="topbar-left">
+              {isNestedFolder && (
+                <button type="button" className="back-button" onClick={onGoBack} aria-label="Go to parent folder">
+                  <ArrowLeft size={18} />
+                </button>
+              )}
+              <h1 className="view-title">{title}</h1>
+              {isCombinedView && !isNestedFolder && (
+                <div className="filter-pills" role="group" aria-label="Filter by drive">
+                  <button
+                    type="button"
+                    className={`filter-pill${viewMode === 'all' ? ' active' : ''}`}
+                    onClick={onShowAllFiles}
+                  >All drives</button>
+                  <button
+                    type="button"
+                    className="filter-pill"
+                    title={primaryEmail}
+                    onClick={onShowHome}
+                  >{shortEmail(primaryEmail)}</button>
+                  {accounts.map((account) => (
+                    <button
+                      key={account.id}
+                      type="button"
+                      className="filter-pill"
+                      title={account.email}
+                      onClick={() => onViewLinkedAccount(account.email)}
+                    >{shortEmail(account.email)}</button>
+                  ))}
                 </div>
-              ) : (
-                <div key={i} className="flex flex-col gap-3">
-                  <div className="skeleton w-full aspect-square rounded-2xl" />
-                  <div className="flex flex-col gap-1 px-1">
-                    <div className="skeleton h-[16px] w-[80%] rounded" />
-                    <div className="skeleton h-[14px] w-[50%] rounded" />
-                  </div>
-                </div>
-              )
-            ))}
-          </div>
-        ) : error ? (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="flex flex-col items-center justify-center py-20 text-center"
-          >
-            <div className="w-[88px] h-[88px] rounded-full glass-panel flex items-center justify-center mb-6 border-danger/30">
-              <span className="text-danger font-bold text-2xl">!</span>
+              )}
             </div>
-            <p className="text-[24px] font-bold text-danger tracking-tight drop-shadow-md">Failed to Load Files</p>
-            <p className="text-[16px] text-text-secondary mt-2 font-medium max-w-md">
-              {error?.message || 'An error occurred while fetching your files. Please try refreshing.'}
-            </p>
-          </motion.div>
-        ) : files.length === 0 ? (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="flex flex-col items-center justify-center py-20 text-center"
-          >
-            <div className="w-[88px] h-[88px] rounded-full glass-panel flex items-center justify-center mb-6 shadow-[0_0_30px_rgba(0,240,255,0.2)]">
-              <FolderOpen size={40} className="text-accent drop-shadow-[0_0_10px_rgba(0,240,255,0.6)]" />
-            </div>
-            <p className="text-[24px] font-bold text-text-primary tracking-tight drop-shadow-md">No items found</p>
-            <p className="text-[16px] text-text-secondary mt-2 font-medium">
-              {viewMode === 'all' ? 'Your drive is completely empty.' : 'This folder is empty.'}
-            </p>
-          </motion.div>
-        ) : filteredFiles.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-20 text-center">
-            <p className="text-[20px] font-bold text-text-primary tracking-tight">No {activeCategory} found</p>
-            <p className="text-[14px] text-text-secondary mt-1">
-              There are no {activeCategory} in this view.
-            </p>
-          </div>
-        ) : (
-          <>
-            {activeCategory === 'images' && (
-              <div className="w-full flex justify-center mb-8">
-                <InteractiveFolderGallery 
-                  folderName="My Photos"
-                  photos={filteredFiles.map((f, i) => ({
-                    id: f.id,
-                    image: f.thumbnailLink || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=800&auto=format&fit=crop'
-                  })).slice(0, 5)}
-                />
+
+            {!isSettings && (
+              <div className="topbar-right">
+                <label className="search-box">
+                  <Search size={15} strokeWidth={1.75} />
+                  <span className="sr-only">Search files across connected drives</span>
+                  <input
+                    type="search"
+                    className="search-input"
+                    placeholder={isCombinedView || viewMode === 'shared'
+                      ? 'Search connected drives'
+                      : 'Search this drive'}
+                    value={searchQuery}
+                    onChange={(event) => onSearchQueryChange(event.target.value)}
+                  />
+                </label>
               </div>
             )}
-            <div className={isListView ? "flex flex-col gap-2" : "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-4 gap-y-8"}>
+          </header>
 
-            {filteredFiles.map((file, index) => (
-              isListView ? (
-                <FileListItem
-                  key={file.id}
-                  file={file}
-                  selected={selectedFiles.has(file.id)}
-                  onSelect={() => onToggleSelect(file.id)}
-                  onNavigate={
-                    isFolder(file.mimeType)
-                      ? () => onNavigateToFolder(file.id, file.name)
-                      : undefined
-                  }
-                  onClick={() => handleFileClick(file)}
-                  isSelectMode={isSelectMode}
-                  index={index}
-                />
-              ) : (
-                <FileCard
-                  key={file.id}
-                  file={file}
-                  selected={selectedFiles.has(file.id)}
-                  onSelect={() => onToggleSelect(file.id)}
-                  onNavigate={
-                    isFolder(file.mimeType)
-                      ? () => onNavigateToFolder(file.id, file.name)
-                      : undefined
-                  }
-                  onClick={() => handleFileClick(file)}
-                  isSelectMode={isSelectMode}
-                  index={index}
-                />
-              )
-            ))}
-          </div>
-          </>
-        )}
+          {isSettings ? children : (
+            <>
+              <section className={`transfer-bar${selectedCount > 0 ? '' : ' idle'}`} aria-label="Transfer selected files">
+                <div className="transfer-status">
+                  <span className="transfer-status-dot" />
+                  <span>{selectedCount > 0
+                    ? `${selectedCount} file${selectedCount === 1 ? '' : 's'} selected`
+                    : 'Select files below to move them between drives'}</span>
+                </div>
+                <div className="transfer-controls">
+                  <select
+                    className="dest-select"
+                    aria-label="Destination account"
+                    value={effectiveDestinationId}
+                    onChange={(event) => setDestinationAccountId(event.target.value)}
+                    disabled={selectedCount === 0 || destinationAccounts.length === 0}
+                  >
+                    {destinationAccounts.length > 0 ? destinationAccounts.map((account) => (
+                      <option key={account.id} value={account.id}>Move to {account.label}</option>
+                    )) : (
+                      <option value="">Select files to choose a destination</option>
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-transfer"
+                    disabled={selectedCount === 0 || !effectiveDestinationId}
+                    onClick={() => onTransfer(effectiveDestinationId)}
+                  >
+                    <Link2 size={14} strokeWidth={1.75} />
+                    Review move
+                  </button>
+                  {selectedCount > 0 && (
+                    <button type="button" className="btn-ghost" onClick={onClearSelection}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {selectedCount > 0 && destinationAccounts.length === 0 && (
+                  <span className="transfer-help">Connect another drive or select files from a different account.</span>
+                )}
+              </section>
+
+              {isNestedFolder && breadcrumbs.length > 1 && (
+                <nav className="breadcrumb-row" aria-label="Folder path">
+                  {breadcrumbs.map((item, index) => (
+                    <span key={`${item.id}-${index}`} className="breadcrumb-item">
+                      {index > 0 && <span aria-hidden="true">/</span>}
+                      <button type="button" className="breadcrumb-button" onClick={() => onNavigateToBreadcrumb(index)}>
+                        {item.name}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+              )}
+
+              <section className="files-area" aria-label="Files">
+                {partialErrors.length > 0 && (
+                  <div className="partial-warning" role="status">
+                    <span>Some drives could not be reached: {partialErrors.join(', ')}</span>
+                    <button type="button" className="btn-ghost" onClick={onRefresh}>Retry</button>
+                  </div>
+                )}
+
+                <div className="files-meta-row">
+                  <span>
+                    {filteredFiles.length} of {files.length} item{files.length === 1 ? '' : 's'} loaded
+                    {hasMore ? ' · more available' : ''}
+                  </span>
+                  <div className="files-meta-actions">
+                    <div className="category-pills" role="group" aria-label="Filter files by type">
+                      {categories.map((category) => (
+                        <button
+                          key={category.id}
+                          type="button"
+                          className={`filter-pill${activeCategory === category.id ? ' active' : ''}`}
+                          onClick={() => setActiveCategory(category.id)}
+                        >{category.label}</button>
+                      ))}
+                    </div>
+                    <select
+                      className="dest-select sort-select"
+                      value={sortMode}
+                      onChange={(event) => setSortMode(event.target.value as SortMode)}
+                      aria-label="Sort files"
+                    >
+                      <option value="name">Name</option>
+                      <option value="recent">Recently modified</option>
+                      <option value="largest">Largest first</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="select-all-btn"
+                      onClick={() => onSetFilesSelected(visibleSelectableFiles, !allVisibleSelected)}
+                      disabled={visibleSelectableFiles.length === 0}
+                    >
+                      {allVisibleSelected ? 'Clear visible selection' : 'Select all visible'}
+                    </button>
+                  </div>
+                </div>
+
+                {isLoading ? (
+                  <div className="empty-state" role="status">Loading files from your connected drives…</div>
+                ) : error ? (
+                  <div className="empty-state" role="alert">
+                    <p>{error.message}</p>
+                    <button type="button" className="btn-primary" onClick={onRefresh}>Refresh files</button>
+                  </div>
+                ) : filteredFiles.length > 0 ? (
+                  <>
+                    <div className="file-grid">
+                      {filteredFiles.map((file, index) => {
+                        const sourceEmail = file.accountEmail;
+                        const canTransfer = Boolean(
+                          sourceEmail && ownedAccountEmails.has(sourceEmail.toLowerCase()) &&
+                          (!file.ownerEmail || file.ownerEmail.toLowerCase() === sourceEmail.toLowerCase())
+                        );
+                        return (
+                          <FileCard
+                            key={file.id}
+                            file={file}
+                            index={index}
+                            selected={selectedFileIds.has(file.id)}
+                            canTransfer={canTransfer}
+                            onToggleSelect={(selected) => onToggleFile(file, selected)}
+                            onOpen={() => openFile(file)}
+                          />
+                        );
+                      })}
+                    </div>
+                    {hasMore && (
+                      <div className="load-more-wrap">
+                        {loadMoreError && <p className="account-health expired" role="alert">{loadMoreError}</p>}
+                        <button type="button" className="btn-ghost load-more-button" onClick={onLoadMore} disabled={isLoadingMore}>
+                          {isLoadingMore ? 'Loading more files…' : 'Load more files'}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="empty-state">
+                    {searchQuery.trim()
+                      ? 'No files match that search. Try a different name or clear your search.'
+                      : activeCategory !== 'all'
+                        ? `No ${activeCategory} in this view.`
+                        : viewMode === 'shared'
+                          ? 'Files shared with your connected drives will appear here.'
+                          : 'No files in this view yet.'}
+                    {hasMore && (
+                      <button type="button" className="btn-ghost load-more-button" onClick={onLoadMore} disabled={isLoadingMore}>
+                        {isLoadingMore ? 'Loading more files…' : 'Load more files'}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+              </section>
+            </>
+          )}
+        </main>
       </div>
-
-      {/* Bottom Sheet for File Options */}
-      <BottomSheet 
-        isOpen={!!activeFileSheet} 
-        onClose={() => setActiveFileSheet(null)}
-      >
-        {activeFileSheet && (
-          <div className="space-y-6">
-            <div className="px-5 pt-6 pb-4 flex gap-4 border-b border-surface-3 relative">
-              <div className="w-14 h-14 bg-gradient-to-br from-accent to-blue-600 rounded-[16px] shadow-lg shadow-accent/20 flex items-center justify-center text-white">
-                <File size={28} strokeWidth={2.5} />
-              </div>
-              <div className="flex-1 min-w-0 flex flex-col justify-center pr-8">
-                <h3 className="text-[20px] font-bold text-text-primary truncate drop-shadow-sm">
-                  {activeFileSheet.name}
-                </h3>
-                <p className="text-[14px] text-text-secondary font-medium mt-1">
-                  Document • {formatBytes(activeFileSheet.size || 0)}
-                </p>
-              </div>
-              <button 
-                onClick={() => setActiveFileSheet(null)}
-                className="absolute top-6 right-5 w-8 h-8 rounded-full bg-surface-2 flex items-center justify-center hover:bg-surface-3 transition-colors cursor-pointer"
-              >
-                <span className="text-text-secondary font-bold text-xl leading-none">×</span>
-              </button>
-            </div>
-
-            <div className="glass-panel rounded-2xl overflow-hidden shadow-xl border border-white/10">
-              <button 
-                onClick={() => {
-                  onToggleSelect(activeFileSheet.id);
-                  setActiveFileSheet(null);
-                  setIsSelectMode(true);
-                }}
-                className="w-full flex items-center gap-4 px-5 py-4 text-left hover:bg-surface-2 active:bg-surface-3 transition-all border-b border-surface-3"
-              >
-                <div className="w-8 h-8 rounded-full bg-accent/20 flex items-center justify-center"><Download size={18} className="text-accent" /></div>
-                <span className="text-[17px] font-semibold text-text-primary">Select for Transfer</span>
-              </button>
-              
-              <button className="w-full flex items-center gap-4 px-5 py-4 text-left hover:bg-surface-2 active:bg-surface-3 transition-all border-b border-surface-3">
-                <div className="w-8 h-8 rounded-full bg-accent/20 flex items-center justify-center"><Share size={18} className="text-accent" /></div>
-                <span className="text-[17px] font-semibold text-text-primary">Share Link</span>
-              </button>
-
-              <button className="w-full flex items-center gap-4 px-5 py-4 text-left hover:bg-surface-2 active:bg-surface-3 transition-all border-b border-surface-3">
-                <div className="w-8 h-8 rounded-full bg-surface-2 flex items-center justify-center"><Info size={18} className="text-text-primary" /></div>
-                <span className="text-[17px] font-semibold text-text-primary">Get Info</span>
-              </button>
-
-              <button className="w-full flex items-center gap-4 px-5 py-4 text-left hover:bg-surface-2 active:bg-error/20 transition-all">
-                <div className="w-8 h-8 rounded-full bg-error/20 flex items-center justify-center"><Trash2 size={18} className="text-error" /></div>
-                <span className="text-[17px] font-semibold text-error">Delete</span>
-              </button>
-            </div>
-          </div>
-        )}
-      </BottomSheet>
     </div>
   );
 }

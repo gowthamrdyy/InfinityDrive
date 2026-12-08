@@ -36,42 +36,59 @@ export function createDriveClientFromRefreshToken(
   return google.drive({ version: 'v3', auth });
 }
 
-/**
- * Lists files in a Drive folder (or root if no folderId specified).
- * Returns a typed array of DriveFile objects.
- */
-export async function listFiles(
+/** Lists one page of files in a Drive folder or across the whole drive. */
+export async function listFilesPage(
   drive: drive_v3.Drive,
-  folderId?: string
-): Promise<DriveFile[]> {
-  
-  // If 'all' is passed, fetch everything including folders
-  const q = folderId === 'all' 
+  folderId?: string,
+  options: { pageToken?: string; pageSize?: number; recent?: boolean; search?: string } = {}
+): Promise<{ files: DriveFile[]; nextPageToken?: string }> {
+  let q = folderId === 'all'
     ? `trashed = false`
     : folderId === 'shared'
       ? `sharedWithMe = true and trashed = false`
       : `'${folderId || 'root'}' in parents and trashed = false`;
 
+  const search = options.search?.trim();
+  if (search) {
+    const escapedSearch = search.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
+    q += ` and (name contains '${escapedSearch}' or fullText contains '${escapedSearch}')`;
+  }
+
   const response = await withBackoff(() =>
     drive.files.list({
       q,
-      fields: 'files(id, name, mimeType, size, iconLink, thumbnailLink, modifiedTime, parents, shared)',
-      orderBy: 'folder,name',
-      pageSize: 200,
+      fields: 'nextPageToken, files(id, name, mimeType, size, iconLink, thumbnailLink, modifiedTime, parents, shared, webViewLink, owners(emailAddress))',
+      orderBy: options.recent ? 'modifiedTime desc' : 'folder,name',
+      pageSize: options.pageSize ?? 200,
+      pageToken: options.pageToken,
     })
   );
 
-  return (response.data.files || []).map((file) => ({
-    id: file.id!,
-    name: file.name!,
-    mimeType: file.mimeType!,
-    size: file.size || undefined,
-    iconLink: file.iconLink || undefined,
-    thumbnailLink: file.thumbnailLink || undefined,
-    modifiedTime: file.modifiedTime || undefined,
-    parents: file.parents || undefined,
-    shared: file.shared || undefined,
-  }));
+  return {
+    files: (response.data.files || []).map((file) => ({
+      id: file.id!,
+      name: file.name!,
+      mimeType: file.mimeType!,
+      size: file.size || undefined,
+      iconLink: file.iconLink || undefined,
+      thumbnailLink: file.thumbnailLink || undefined,
+      modifiedTime: file.modifiedTime || undefined,
+      parents: file.parents || undefined,
+      shared: file.shared || undefined,
+      webViewLink: file.webViewLink || undefined,
+      ownerEmail: file.owners?.[0]?.emailAddress || undefined,
+    })),
+    nextPageToken: response.data.nextPageToken || undefined,
+  };
+}
+
+/** Lists the first page for call sites that do not need pagination. */
+export async function listFiles(
+  drive: drive_v3.Drive,
+  folderId?: string
+): Promise<DriveFile[]> {
+  const page = await listFilesPage(drive, folderId, { pageSize: 1000 });
+  return page.files;
 }
 
 /**
@@ -112,7 +129,24 @@ export async function shareFile(
   drive: drive_v3.Drive,
   fileId: string,
   email: string
-): Promise<string> {
+): Promise<string | undefined> {
+  let pageToken: string | undefined;
+  do {
+    const response = await withBackoff(() =>
+      drive.permissions.list({
+        fileId,
+        fields: 'nextPageToken, permissions(id, type, emailAddress)',
+        pageSize: 100,
+        pageToken,
+      })
+    );
+    const existing = response.data.permissions?.find((permission) =>
+      permission.type === 'user' && permission.emailAddress?.toLowerCase() === email.toLowerCase()
+    );
+    if (existing) return undefined;
+    pageToken = response.data.nextPageToken || undefined;
+  } while (pageToken);
+
   const response = await withBackoff(() =>
     drive.permissions.create({
       fileId,
@@ -127,6 +161,15 @@ export async function shareFile(
   );
 
   return response.data.id!;
+}
+
+/** Removes a direct file permission created for a transfer. */
+export async function deleteFilePermission(
+  drive: drive_v3.Drive,
+  fileId: string,
+  permissionId: string
+): Promise<void> {
+  await withBackoff(() => drive.permissions.delete({ fileId, permissionId }));
 }
 
 /**

@@ -7,6 +7,7 @@
 
 import NextAuth from 'next-auth';
 import Google from 'next-auth/providers/google';
+import { FieldValue } from 'firebase-admin/firestore';
 import { db } from './firebase';
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
@@ -44,11 +45,13 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     /**
      * SignIn callback: Prevent linked accounts from logging in as primary
      */
-    async signIn({ user, account, profile }) {
+    async signIn({ profile }) {
       if (profile?.email) {
         try {
           // Query across all users to see if this email is registered as a linked account
-          const linkedQuery = await db.collectionGroup('linkedAccounts').where('email', '==', profile.email).get();
+          const linkedQuery = await db.collectionGroup('linkedAccounts')
+            .where('email', '==', profile.email.toLowerCase())
+            .get();
           if (!linkedQuery.empty) {
             // This is a linked account! Find the primary account.
             const primaryEmail = linkedQuery.docs[0].ref.parent.parent?.id;
@@ -59,8 +62,8 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
           }
         } catch (error) {
           console.error('[Auth] Failed to query linked accounts during sign in:', error);
-          // If the query fails (e.g. missing collection group index), just allow sign in
-          return true;
+          // The app cannot safely decide whether this account is primary without Firestore.
+          return '/?error=auth_check_failed';
         }
       }
       return true;
@@ -83,22 +86,36 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         // Upsert user in Firestore
         try {
           const userRef = db.collection('users').doc(profile.email);
-          const updateData: Record<string, any> = {
+          const updateData = {
             primaryEmail: profile.email,
             name: profile.name || null,
             image: (profile.picture as string) || null,
-            accessToken: account.access_token || null,
+            // Remove tokens written by the previous version. OAuth tokens stay
+            // inside the encrypted, HTTP-only Auth.js JWT cookie.
+            accessToken: FieldValue.delete(),
+            refreshToken: FieldValue.delete(),
             updatedAt: new Date().toISOString(),
           };
-          
-          if (account.refresh_token) {
-            updateData.refreshToken = account.refresh_token;
-          }
 
           // Use set with merge: true for upsert behavior
           await userRef.set(updateData, { merge: true });
+          token.legacyTokensRemoved = true;
         } catch (error) {
           console.error('[Auth] Failed to upsert user in Firestore:', error);
+        }
+      }
+
+      // Remove plaintext tokens from accounts created by older app versions,
+      // including users who still have a valid encrypted session cookie.
+      if (token.email && !token.legacyTokensRemoved) {
+        try {
+          await db.collection('users').doc(String(token.email)).set({
+            accessToken: FieldValue.delete(),
+            refreshToken: FieldValue.delete(),
+          }, { merge: true });
+          token.legacyTokensRemoved = true;
+        } catch (error) {
+          console.error('[Auth] Failed to remove legacy token fields:', error);
         }
       }
 
@@ -114,9 +131,6 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         session.user.name = token.name as string;
         session.user.image = token.picture as string;
       }
-      // Attach tokens to session (server-side only, won't be sent to client)
-      (session as unknown as Record<string, unknown>).accessToken = token.accessToken;
-      (session as unknown as Record<string, unknown>).refreshToken = token.refreshToken;
       return session;
     },
   },

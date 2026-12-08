@@ -11,6 +11,16 @@ import { decrypt } from '@/lib/encryption';
 import { createDriveClientFromRefreshToken, getStorageQuota } from '@/lib/google-drive';
 import type { LinkedAccountInfo } from '@/types';
 
+interface AccountRecord {
+  id: string;
+  email?: string;
+  encryptedRefreshToken?: string;
+  status?: 'ACTIVE' | 'EXPIRED';
+  storageUsed?: number | string;
+  storageLimit?: number | string;
+  linkedAt?: string;
+}
+
 export async function GET() {
   try {
     const session = await auth();
@@ -26,18 +36,21 @@ export async function GET() {
       return NextResponse.json({ accounts: [] });
     }
 
-    const accountsData = snapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() } as any));
+    const accountsData: AccountRecord[] = snapshot.docs.map((doc) => ({
+      ...doc.data() as AccountRecord,
+      id: doc.id,
+    }));
 
     // Map linked accounts and optionally refresh their storage info
     const accounts: LinkedAccountInfo[] = await Promise.all(
-      accountsData.map(async (account: any) => {
-        let storageUsed = account.storageUsed ? Number(account.storageUsed) : null;
-        let storageLimit = account.storageLimit ? Number(account.storageLimit) : null;
+      accountsData.map(async (account) => {
+        let storageUsed = account.storageUsed != null ? Number(account.storageUsed) : null;
+        let storageLimit = account.storageLimit != null ? Number(account.storageLimit) : null;
         let status = account.status;
 
         // Try to fetch current storage info (and validate token)
         try {
-          const refreshToken = decrypt(account.encryptedRefreshToken);
+          const refreshToken = decrypt(String(account.encryptedRefreshToken || ''));
           const drive = createDriveClientFromRefreshToken(refreshToken);
           const { quota } = await getStorageQuota(drive);
           storageUsed = quota.usage;
@@ -53,19 +66,19 @@ export async function GET() {
           });
         } catch {
           // Token is likely expired or revoked
-          if (status === 'ACTIVE') {
+          if (status !== 'EXPIRED') {
             await linkedAccountsRef.doc(account.id).update({
               status: 'EXPIRED',
               updatedAt: new Date().toISOString(),
             });
-            status = 'EXPIRED';
+          status = 'EXPIRED';
           }
         }
 
         return {
           id: account.id,
-          email: account.email,
-          status: status as 'ACTIVE' | 'EXPIRED',
+          email: account.email || account.id,
+          status: status === 'ACTIVE' ? 'ACTIVE' : 'EXPIRED',
           storageUsed,
           storageLimit,
           linkedAt: account.linkedAt || new Date().toISOString(),

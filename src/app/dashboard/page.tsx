@@ -10,9 +10,16 @@ import { DashboardClient } from './DashboardClient';
 export default async function DashboardPage() {
   const session = await auth();
 
-  if (!session) {
+  if (!session?.user?.email) {
     redirect('/');
   }
 
-  return <DashboardClient />;
+  return (
+    <DashboardClient
+      primaryAccount={{
+        email: session.user.email,
+        name: session.user.name || 'My Drive',
+      }}
+    />
+  );
 }

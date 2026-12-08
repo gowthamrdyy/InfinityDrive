@@ -1,73 +1,91 @@
-# ♾️ InfinityDrive
+# InfinityDrive
 
-InfinityDrive is a revolutionary, unlimited storage solution built on top of Google Drive. By seamlessly linking multiple Google accounts together under one unified dashboard, InfinityDrive allows you to aggregate your cloud storage without paying for premium subscriptions. 
+InfinityDrive brings your connected Google Drive accounts into one workspace. Browse each drive, search across them, compare storage use, and move selected files between accounts.
 
-Stop managing multiple accounts. Start experiencing infinite storage.
+## What you can do
 
-## ✨ Features
+- Browse a combined file view or open a specific connected drive.
+- Search file names and indexed file contents across connected drives.
+- Filter by folders, images, and documents; sort by name, recent activity, or size.
+- Review recent and shared items, storage totals, and account connection status.
+- Select eligible files, choose a destination, and review a move before it starts.
+- Load more results as needed and reconnect accounts whose access has expired.
 
-- **Unified Dashboard**: View, manage, and search all your files across your primary and linked Google accounts in one beautiful, single-pane-of-glass interface.
-- **Cross-Account Merging**: The "All Files" view concurrently fetches and aggregates files across all your connected accounts, perfectly sorted and badged.
-- **Seamless Transfers**: Move files between your Google accounts instantly with a single click. Offload large files from your primary account to a secondary account to free up space.
-- **Smart Quota Management**: Real-time visualization of your storage limits and usage across all linked accounts.
-- **Premium UI**: Built with a sleek, modern aesthetic using Tailwind CSS and Framer Motion. Features include a breathtaking scroll-tilted grid landing page, interactive 3D folder galleries, and glassmorphic design elements.
+Files owned by another account and folders are not selectable for moves. Open folders to select files inside them.
 
-## 🚀 Tech Stack
+### How a move works
 
-- **Framework**: Next.js 16 (App Router)
-- **Styling**: Tailwind CSS v4 & Framer Motion
-- **Authentication**: NextAuth.js (v5 Beta)
-- **Database**: Firebase / Firestore
-- **API Integration**: Google Drive API (`googleapis`)
-- **State Management**: SWR (Stale-While-Revalidate)
+InfinityDrive copies each selected file to the destination account, then permanently deletes the source file. The review screen explains this before you confirm. If the copy fails, the source stays in place. If the copy succeeds but deleting the source fails, a copy may remain in both drives. Check both drives before retrying a failed move. A successful move does not increase the combined storage limit; each account keeps its own Google storage quota.
 
-## 🛠️ Getting Started
+Google Drive's `files.delete` API permanently deletes owned files rather than moving them to Trash. See the [Google Drive API reference](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/delete).
 
-### Prerequisites
+## Set up the app
 
-1. A Firebase project with Firestore enabled.
-2. A Google Cloud project with the **Google Drive API** enabled and OAuth credentials configured.
+### 1. Configure Google OAuth
 
-### Environment Setup
+In a Google Cloud project:
 
-Create a `.env.local` file in the root directory:
+1. Enable the Google Drive API and configure the OAuth consent screen.
+2. Create a **Web application** OAuth client.
+3. Add these authorized redirect URIs for local development:
+   - `http://localhost:3000/api/auth/callback/google`
+   - `http://localhost:3000/api/accounts/link`
+4. Add your production domain with the same two callback paths before deploying.
 
-```bash
-# NextAuth
-NEXTAUTH_URL="http://localhost:3000"
-NEXTAUTH_SECRET="your-nextauth-secret"
+InfinityDrive requests Google sign-in details and the Drive scope so it can list and move files. Google may require OAuth verification for a public release.
 
-# Google OAuth
-GOOGLE_CLIENT_ID="your-google-client-id"
-GOOGLE_CLIENT_SECRET="your-google-client-secret"
+### 2. Configure Firestore
 
-# Firebase Admin
-FIREBASE_PROJECT_ID="your-firebase-project-id"
-FIREBASE_CLIENT_EMAIL="your-firebase-client-email"
-FIREBASE_PRIVATE_KEY="your-firebase-private-key"
+Create a Firebase project, enable Firestore, and create a named database called `infinitydrive`. Create a service account with access to that database. The app stores account records and encrypted refresh tokens there.
 
-# Encryption (32-byte hex string)
-ENCRYPTION_KEY="your-32-byte-encryption-key"
+### 3. Add environment settings
+
+Copy `.env.example` to `.env.local` and fill in the values. Keep `.env.local` private and never commit it.
+
+Generate a 32-byte encryption key with:
+
+```sh
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-### Installation
+Put the resulting 64-character hexadecimal string in `ENCRYPTION_KEY`. Preserve the key after deployment; changing it makes previously saved linked-account tokens unreadable.
 
-```bash
-# Install dependencies
-npm install
+### 4. Install and run
 
-# Run the development server
+```sh
+npm ci
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) and sign in with the primary Google account. From the dashboard, choose **Link Google Drive** to connect additional accounts.
 
-## 🔐 Security
+## Environment variables
 
-- **Client-Side Safety**: Access tokens and refresh tokens are managed entirely server-side.
-- **Encrypted Storage**: Secondary account refresh tokens are strictly encrypted using AES-256-GCM before being stored in Firestore.
-- **Token Auto-Refresh**: Tokens are automatically refreshed in the background upon expiration, ensuring uninterrupted access without manual re-authentication.
+| Variable | Purpose |
+| --- | --- |
+| `AUTH_URL` | App origin, such as `http://localhost:3000` |
+| `AUTH_SECRET` | Secret used by Auth.js to encrypt sessions |
+| `GOOGLE_CLIENT_ID` | Google OAuth client ID |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth client secret |
+| `FIREBASE_PROJECT_ID` | Firebase project ID |
+| `FIREBASE_CLIENT_EMAIL` | Firebase service account email |
+| `FIREBASE_PRIVATE_KEY` | Firebase service account private key; preserve newlines or use `\n` escapes |
+| `ENCRYPTION_KEY` | 64-character hexadecimal key for linked-account refresh tokens |
 
-## 📄 License
+`NEXTAUTH_SECRET` is also accepted as a compatibility fallback for `AUTH_SECRET`.
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+## Verify changes
+
+```sh
+npx tsc --noEmit
+npm run lint
+npm run build
+```
+
+## Stack
+
+- Next.js App Router, React, and TypeScript
+- Auth.js with Google OAuth
+- Google Drive API
+- Firebase Admin and Firestore
+- Tailwind CSS and SWR
